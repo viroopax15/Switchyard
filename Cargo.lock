@@ -1854,6 +1854,7 @@ dependencies = [
  "clap",
  "futures-util",
  "http-body-util",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",

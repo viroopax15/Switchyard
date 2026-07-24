@@ -62,10 +62,28 @@ impl Error for ServerError {}
 /// Result returned by server setup and lifecycle operations.
 pub type ServerResult<T> = std::result::Result<T, ServerError>;
 
+/// Anthropic upstream that `POST /v1/messages/count_tokens` forwards to.
+///
+/// A routing chain produces completions, not token counts, and the built
+/// algorithm graph erases each target's `base_url`/`api_key`. So the config
+/// builder captures the first Anthropic-format target here at build time.
+#[derive(Clone, Debug)]
+pub struct CountTokensTarget {
+    /// Upstream base URL (bare host, `/v1`, or already-specific `/v1/messages`).
+    pub base_url: String,
+    /// Resolved API key sent as `x-api-key`, when the client configured one.
+    pub api_key: Option<String>,
+    /// Real upstream model id the inbound route name is rewritten to.
+    pub model: String,
+    /// Extra headers copied from the llm client config.
+    pub extra_headers: BTreeMap<String, String>,
+}
+
 /// Shared server state used by all endpoint handlers.
 #[derive(Clone)]
 pub struct ServerState {
     routes: Arc<BTreeMap<String, Arc<dyn Algorithm>>>,
+    count_tokens: Option<Arc<CountTokensTarget>>,
 }
 
 impl ServerState {
@@ -88,7 +106,15 @@ impl ServerState {
         }
         Ok(Self {
             routes: Arc::new(entries),
+            count_tokens: None,
         })
+    }
+
+    /// Sets the Anthropic upstream `POST /v1/messages/count_tokens` forwards to.
+    #[must_use]
+    pub fn with_count_tokens_target(mut self, target: CountTokensTarget) -> Self {
+        self.count_tokens = Some(Arc::new(target));
+        self
     }
 
     /// Returns the route model IDs served by the configured algorithms.
@@ -188,6 +214,7 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/responses", post(openai_responses))
         .route("/v1/models", get(models))
         .route("/health", get(health))
@@ -244,6 +271,87 @@ async fn openai_responses(
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
     handle_endpoint(state, headers, body, WireFormat::OpenAiResponses).await
+}
+
+/// Anthropic Messages API version sent upstream on forwarded count-token calls.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Anthropic token counting. A routing chain can't count tokens, so this
+/// forwards to the configured Anthropic upstream (the same one the strong tier
+/// calls) with its own credentials and model. Returns 400 when none exists.
+async fn anthropic_count_tokens(
+    State(state): State<ServerState>,
+    body: std::result::Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Some(target) = state.count_tokens.clone() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "count_tokens is unavailable: no anthropic_messages target is configured",
+            "invalid_request_error",
+            "no_anthropic_target",
+        );
+    };
+    let mut body = match llm_json_body(body) {
+        Ok(body) => body,
+        Err(message) => return invalid_body_error(message),
+    };
+    // The inbound route name is not a real model; rewrite it to the upstream's.
+    body["model"] = Value::String(target.model.clone());
+
+    let mut request = reqwest::Client::new()
+        .post(count_tokens_url(&target.base_url))
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .json(&body);
+    if let Some(api_key) = &target.api_key {
+        request = request.header("x-api-key", api_key);
+    }
+    for (name, value) in &target.extra_headers {
+        request = request.header(name, value);
+    }
+
+    let upstream = match request.send().await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                format!("count_tokens upstream request failed: {error}"),
+                "upstream_error",
+                "upstream_error",
+            );
+        }
+    };
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let payload = match upstream.bytes().await {
+        Ok(payload) => payload,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                format!("count_tokens upstream response read failed: {error}"),
+                "upstream_error",
+                "upstream_error",
+            );
+        }
+    };
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        payload,
+    )
+        .into_response()
+}
+
+// Accept a bare host, a `/v1` root, or an already-specific `/v1/messages` URL,
+// then append the count-tokens path — mirrors the client's `anthropic_url`.
+fn count_tokens_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/v1/messages") {
+        format!("{base}/count_tokens")
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages/count_tokens")
+    } else {
+        format!("{base}/v1/messages/count_tokens")
+    }
 }
 
 async fn handle_endpoint(
@@ -532,5 +640,31 @@ fn host_for_url(ip: std::net::IpAddr) -> String {
     match ip {
         std::net::IpAddr::V4(ip) => ip.to_string(),
         std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_tokens_url;
+
+    #[test]
+    fn count_tokens_url_joins_every_base_url_shape() {
+        assert_eq!(
+            count_tokens_url("https://host/v1"),
+            "https://host/v1/messages/count_tokens"
+        );
+        assert_eq!(
+            count_tokens_url("https://host/v1/messages"),
+            "https://host/v1/messages/count_tokens"
+        );
+        assert_eq!(
+            count_tokens_url("https://host"),
+            "https://host/v1/messages/count_tokens"
+        );
+        // Trailing slash is trimmed before the join.
+        assert_eq!(
+            count_tokens_url("https://host/v1/"),
+            "https://host/v1/messages/count_tokens"
+        );
     }
 }

@@ -13,7 +13,7 @@ use libsy::{Algorithm, LlmTarget, LlmTargetSet, RoutedLlmClient};
 use serde::Deserialize;
 use switchyard_llm_client::{Backend, HttpBackendConfig, ModelConfig, TranslatingLlmClient};
 
-use crate::{ServerError, ServerResult, ServerState};
+use crate::{CountTokensTarget, ServerError, ServerResult, ServerState};
 
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
@@ -67,7 +67,36 @@ impl ServerConfig {
                 build_algorithm(route_name, config, &targets)?,
             ));
         }
-        ServerState::new(routes)
+        let state = ServerState::new(routes)?;
+        match self.anthropic_count_tokens_target()? {
+            Some(target) => Ok(state.with_count_tokens_target(target)),
+            None => Ok(state),
+        }
+    }
+
+    /// Capture the Anthropic upstream for `POST /v1/messages/count_tokens`.
+    ///
+    /// The built algorithm graph drops each target's endpoint, so it must be
+    /// captured here. Targets live in a `BTreeMap`, so "first" is the
+    /// lexicographically first target whose llm client is `anthropic_messages`.
+    fn anthropic_count_tokens_target(&self) -> ServerResult<Option<CountTokensTarget>> {
+        for target in self.targets.values() {
+            let client = self.llm_clients.get(&target.llm_client).ok_or_else(|| {
+                ServerError::new(format!(
+                    "target references unknown llm client {}",
+                    target.llm_client
+                ))
+            })?;
+            if matches!(client.format, ClientFormat::AnthropicMessages) {
+                return Ok(Some(CountTokensTarget {
+                    base_url: client.base_url.trim().to_string(),
+                    api_key: resolve_api_key(&target.llm_client, client)?,
+                    model: target.id.clone(),
+                    extra_headers: client.extra_headers.clone(),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn build_clients(&self) -> ServerResult<BTreeMap<String, Arc<dyn RoutedLlmClient>>> {
@@ -186,14 +215,9 @@ impl RouteConfig {
     }
 }
 
-fn build_backend(client_name: &str, config: &LlmClientConfig) -> ServerResult<Backend> {
-    let base_url = config.base_url.trim();
-    if base_url.is_empty() {
-        return Err(ServerError::new(format!(
-            "llm client {client_name} base_url must not be empty"
-        )));
-    }
-    let api_key = config
+/// Resolve a client's API key from its `api_key_env` variable, if configured.
+fn resolve_api_key(client_name: &str, config: &LlmClientConfig) -> ServerResult<Option<String>> {
+    config
         .api_key_env
         .as_deref()
         .map(|variable| {
@@ -214,10 +238,19 @@ fn build_backend(client_name: &str, config: &LlmClientConfig) -> ServerResult<Ba
             }
             Ok(api_key)
         })
-        .transpose()?;
+        .transpose()
+}
+
+fn build_backend(client_name: &str, config: &LlmClientConfig) -> ServerResult<Backend> {
+    let base_url = config.base_url.trim();
+    if base_url.is_empty() {
+        return Err(ServerError::new(format!(
+            "llm client {client_name} base_url must not be empty"
+        )));
+    }
     let http = HttpBackendConfig {
         base_url: base_url.to_string(),
-        api_key,
+        api_key: resolve_api_key(client_name, config)?,
         extra_headers: config.extra_headers.clone(),
     };
     Ok(match config.format {
