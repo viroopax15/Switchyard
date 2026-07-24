@@ -12,12 +12,15 @@ backend calls.
 
 import logging
 from collections.abc import Iterator, Mapping
-from typing import Any, ClassVar, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeAlias
 
 from switchyard.lib.model_listing import model_entry
 from switchyard.lib.proxy_context import ProxyContext
 from switchyard.lib.roles import TranslatedResponse
 from switchyard_rust.core import ChatRequest
+
+if TYPE_CHECKING:
+    from switchyard.lib.backends.llm_target import LlmTarget
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +72,27 @@ class RouteTable:
         # tracks what the user actually picked via /model, with no delay
         # for streaming responses.
         self._last_looked_up: str | None = None
+        # First Anthropic-format target declared by any route, captured at
+        # build time so ``POST /v1/messages/count_tokens`` can forward to a
+        # real Anthropic upstream. The runtime chains drop the full
+        # ``LlmTarget`` (base_url/api_key), so it must be recorded here while
+        # the config is still in hand.
+        self._anthropic_target: LlmTarget | None = None
+
+    def note_anthropic_target(self, target: "LlmTarget") -> None:
+        """Record *target* as the count-tokens upstream if it's the first
+        Anthropic-format target seen. Non-Anthropic targets are ignored."""
+        from switchyard.lib.backends.llm_target import BackendFormat
+
+        if self._anthropic_target is None and getattr(target, "format", None) == (
+            BackendFormat.ANTHROPIC
+        ):
+            self._anthropic_target = target
+
+    @property
+    def anthropic_target(self) -> "LlmTarget | None":
+        """The Anthropic upstream for ``/v1/messages/count_tokens`` (or ``None``)."""
+        return self._anthropic_target
 
     def register(
         self,

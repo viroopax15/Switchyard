@@ -643,6 +643,8 @@ def _merge_random_routing_route(
     random_config = RandomRoutingConfig.model_validate(
         _route_config(route, target_defaults, ("strong", "weak"))
     )
+    table.note_anthropic_target(random_config.strong)
+    table.note_anthropic_target(random_config.weak)
     sub_table = build_random_routing_table(
         config=random_config,
         stats=stats,
@@ -695,6 +697,7 @@ def _merge_discovered_single_tier(
       - Every catalog entry from the tier's ``GET /v1/models`` after that.
     """
     tier = _passthrough_target(model_id, route, target_defaults, route_type)
+    table.note_anthropic_target(tier)
     sub_table = build_passthrough_table(
         (tier,),
         stats,
@@ -783,6 +786,8 @@ def _merge_multi_target_discovery(
     weak = _target_value(
         route.get("weak"), target_defaults, default_id="weak", where="weak",
     )
+    table.note_anthropic_target(strong)
+    table.note_anthropic_target(weak)
     sub_table = build_passthrough_table(
         (strong, weak),
         stats,
